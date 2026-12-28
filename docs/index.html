@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BM25 over two million Arabic passages</title>
+<style>
+:root { --ink:#111827; --muted:#6b7280; --line:#e5e7eb; --accent:#7c2d12; --bg:#ffffff; --panel:#fafaf9; }
+* { box-sizing:border-box; }
+body { margin:0; background:var(--bg); color:var(--ink);
+  font:16px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif; }
+main { max-width:1000px; margin:0 auto; padding:56px 24px 96px; }
+h1 { font-size:clamp(30px,4.2vw,44px); line-height:1.12; letter-spacing:-0.02em; margin:0 0 14px; }
+h2 { font-size:21px; margin:50px 0 8px; letter-spacing:-0.01em; }
+h3 { font-size:13px; text-transform:uppercase; letter-spacing:0.08em; color:var(--muted); margin:24px 0 8px; }
+p { margin:10px 0; max-width:74ch; }
+.lede { font-size:18px; color:#374151; }
+.meta { color:var(--muted); font-size:14px; }
+.stats { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:1px; background:var(--line);
+  border:1px solid var(--line); margin:30px 0 6px; }
+@media (max-width:760px){ .stats{ grid-template-columns:repeat(2,minmax(0,1fr)); } }
+.stat { background:var(--bg); padding:15px 12px; }
+.stat b { display:block; font-size:clamp(16px,1.9vw,22px); font-variant-numeric:tabular-nums; letter-spacing:-0.02em; }
+.stat span { display:block; font-size:11px; text-transform:uppercase; letter-spacing:0.07em; color:var(--muted); margin-top:4px; }
+table { border-collapse:collapse; width:100%; font-size:14px; margin:12px 0 6px; }
+th,td { text-align:left; padding:8px 10px; border-bottom:1px solid var(--line); vertical-align:top; }
+thead th { font-size:11px; text-transform:uppercase; letter-spacing:0.07em; color:var(--muted); border-bottom:1px solid #d1d5db; }
+.num { text-align:right; font-variant-numeric:tabular-nums; white-space:nowrap; }
+tbody tr:hover { background:var(--panel); }
+.note { background:var(--panel); border-left:3px solid var(--accent); padding:12px 16px; margin:16px 0; }
+pre { background:var(--panel); padding:14px 16px; overflow-x:auto; font-size:13px; border-radius:4px; }
+code { font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:13px; background:#f5f5f4; padding:1px 5px; border-radius:3px; }
+.ar { direction:rtl; text-align:right; font-family:"Segoe UI","Geeza Pro","Noto Naskh Arabic",serif; }
+.hit { border:1px solid var(--line); border-radius:6px; padding:14px 16px; margin:12px 0; }
+.hit h4 { margin:0 0 4px; font-size:16px; font-weight:600; }
+.passage { border-top:1px dashed var(--line); padding-top:8px; margin-top:8px; font-size:14px; }
+.passage b { font-variant-numeric:tabular-nums; color:var(--accent); font-weight:600; }
+ul.limits { max-width:76ch; } ul.limits li { margin:7px 0; }
+footer { margin-top:60px; padding-top:18px; border-top:1px solid var(--line); color:var(--muted); font-size:13px; }
+</style>
+</head>
+<body>
+<main>
+<h1>BM25 over 2,061,414 Arabic passages, scored against human judgments</h1>
+<p class="lede">A retrieval system is only as good as the collection you test it on. This one indexes the Arabic
+part of MIRACL, two million passages, and is measured on 2,896 development queries with real
+relevance judgments. No invented corpus, no five-question evaluation, and the misses are on the page next to
+the hits.</p>
+<p class="meta">Generated 2026-12-28 00:35 UTC from <code>results/*.json</code>.
+Collection: MIRACL Arabic (research use). Index: SQLite, one file, built by this repository.</p>
+
+<div class="stats"><div class="stat"><b>2,061,414</b><span>passages indexed</span></div><div class="stat"><b>2,896</b><span>judged queries</span></div><div class="stat"><b>0.289</b><span>nDCG@10, default k1/b</span></div><div class="stat"><b>0.359</b><span>nDCG@10, tuned, held out</span></div></div>
+
+<h2>The collection and the index</h2>
+<p>2,061,414 passages, 90,157,894 tokens after Arabic folding and stopword removal, 1,775,328 distinct terms,
+average passage length 43.7 tokens. The index is a single SQLite file of about 830 MB: one row per passage,
+and one packed postings blob per term per corpus shard. It is built shard by shard, so a build that runs out
+of time resumes instead of starting again.</p>
+<table>
+<thead><tr><th>what</th><th class="num">value</th></tr></thead>
+<tbody>
+<tr><td>passages</td><td class="num">2,061,414</td></tr>
+<tr><td>tokens indexed</td><td class="num">90,157,894</td></tr>
+<tr><td>distinct terms</td><td class="num">1,775,328</td></tr>
+<tr><td>average passage length</td><td class="num">43.7 tokens</td></tr>
+<tr><td>judged queries</td><td class="num">2,896</td></tr>
+</tbody></table>
+
+<h2>The ranking function</h2>
+<pre>score(q, d) = sum over t in q of  idf(t) · tf · (k1 + 1) / (tf + k1 · (1 - b + b · |d| / avgdl))
+idf(t)      = ln(1 + (N - df + 0.5) / (df + 0.5))</pre>
+<p>Written from the formula, not imported from a library. Before indexing, every text goes through the same
+Arabic folding: tashkeel and tatweel removed, alef and ya forms unified, Arabic-Indic digits to ASCII, Arabic
+punctuation to spaces, then a short stopword list that is written out in the source so a reader can inspect it.
+Documents and queries get exactly the same treatment, which is the part that quietly breaks retrieval when it
+is wrong.</p>
+
+<h2>Results</h2>
+<p>Two runs. The first is the textbook default, k1 = 1.2 and b = 0.75, over every judged query. The second
+picks k1 and b on the first half of the queries and reports on the second half, so the tuned number is not
+tuned on the queries it is reported against.</p>
+<table>
+<thead><tr><th>run</th><th class="num">queries</th><th class="num">nDCG@10</th><th class="num">MAP@100</th>
+<th class="num">Recall@100</th><th class="num">MRR@10</th></tr></thead>
+<tbody>
+<tr><td>default k1=1.2, b=0.75</td><td class="num">2,896</td>
+<td class="num">0.2892</td><td class="num">0.2468</td>
+<td class="num">0.6813</td><td class="num">0.3003</td></tr>
+<tr><td>tuned k1=0.9, b=0.5, held-out half</td><td class="num">1,448</td>
+<td class="num"><strong>0.3590</strong></td><td class="num">0.3062</td>
+<td class="num">0.7584</td><td class="num">0.3767</td></tr>
+</tbody></table>
+
+<h3>The tuning grid, on the first 1,448 queries</h3>
+<table>
+<thead><tr><th>k1</th><th>b</th><th class="num">nDCG@10</th><th class="num">MAP@100</th></tr></thead>
+<tbody><tr><td>0.9</td><td>0.5</td><td class='num'>0.3567</td><td class='num'>0.3032</td></tr><tr><td>0.9</td><td>0.75</td><td class='num'>0.3030</td><td class='num'>0.2571</td></tr><tr><td>0.9</td><td>0.9</td><td class='num'>0.2646</td><td class='num'>0.2240</td></tr><tr><td>1.2</td><td>0.5</td><td class='num'>0.3487</td><td class='num'>0.2952</td></tr><tr><td>1.2</td><td>0.75</td><td class='num'>0.2885</td><td class='num'>0.2434</td></tr><tr><td>1.2</td><td>0.9</td><td class='num'>0.2433</td><td class='num'>0.2054</td></tr><tr><td>1.5</td><td>0.5</td><td class='num'>0.3398</td><td class='num'>0.2885</td></tr><tr><td>1.5</td><td>0.75</td><td class='num'>0.2772</td><td class='num'>0.2336</td></tr><tr><td>1.5</td><td>0.9</td><td class='num'>0.2235</td><td class='num'>0.1890</td></tr></tbody></table>
+<div class="note">Lower <code>b</code> wins clearly, which says the ranking here prefers not to penalise long
+passages: the relevant passages in this collection are often the long ones. That is a fact about MIRACL, not a
+universal rule, and it is why the tuned value is reported on held-out queries only.</div>
+
+<h2>What a ranking looks like</h2>
+<p>Six real queries, the top passages, and the score each one got. These are generated by the same command that
+produces the numbers, not written by hand.</p>
+<div class="hit"><h4 class="ar">متى عقدت الجمعية البرلمانية لمجلس أوروبا دورتها الأولى؟</h4><p class="meta">nDCG@10 1.00 · 1 judged relevant</p><div class="passage"><b>29.7</b> <code>2902421#1</code><div class="ar">عقدت الجمعية دورتها الأولى في ستراسبورغ في 10 أغسطس 1949.</div></div><div class="passage"><b>28.2</b> <code>1063527#1</code><div class="ar">بدأت السيدة 'غُل' مشاريع اجتماعية عديدة تهدف إلى معالجة قضايا مثل الصحة والتعليم وحقوق المرأة. في 7 أكتوبر 2010، أصبحت السيدة 'غُل' السيدة الأولى لمخاطبة الجمعية البرلمانية لمجلس أوروبا بشأن المسائل التي يواجهها الأطفال والنساء.</div></div><div class="passage"><b>27.2</b> <code>3433299#0</code><div class="ar">جيلبرت ماير (و. 1941 – م) هو سياسي، من فرنسا، هو عضوٌ في الاتحاد من أجل حركة شعبيةهو عضوٌ في الجمعية البرلمانية لمجلس أوروبا.</div></div></div><div class="hit"><h4 class="ar">من هو مؤلف سلسلة حرب النجوم؟</h4><p class="meta">nDCG@10 1.00 · 1 judged relevant</p><div class="passage"><b>21.2</b> <code>517434#0</code><div class="ar">حرب النجوم هي سلسلة أفلام أوبرا فضاء ملحمية من ابتكار جورج لوكاس. السلسلة مكونة من ثلاثيتين. حرب النجوم تعدت كونها سلسلة أفلام، بل أُنتِجت كتباً ومسلسلات تلفزيونية وألعاب كمبيوتر وفيديو وكتب مصورة.</div></div><div class="passage"><b>20.3</b> <code>1747836#7</code><div class="ar">تم وصف حياة كوي غون قبل فيلم تهديد الشبح في سلسلة روايات متدرب الجيداي.ظهر كوي غون في العديد من ألعاب الفيديو، وأهمها اقتباس لعبة الفيديو عن الحلقة الأولى تهديد الشبح. ومن الألعاب الأخرى أيضا حرب النجوم:معارك قوة الجيداي، حرب النجوم: أوبي وان، ليغو حرب النجوم.</div></div><div class="passage"><b>20.0</b> <code>4848434#3</code><div class="ar">في 10 كانون الثاني / يناير 2018 ، ذكر أن جون وليامز مؤلف الموسيقي  للافلام الثمانية السابقة, سيكون هو مؤلف موسيقي  "الحلقة التاسعة". الشهر التالي ،أعلن ويليامز أن "الحلقة التاسعة" سيكون آخر فيلم  يألف له الموسيقي في عالم "حرب النجوم".</div></div></div><div class="hit"><h4 class="ar">من هو إسحق النينوي؟</h4><p class="meta">nDCG@10 1.00 · 1 judged relevant</p><div class="passage"><b>20.6</b> <code>276863#0</code><div class="ar">إسحق السرياني أو إسحق النينوي ويُعرف كذلك باسم إسحق القطريهو أحد أساقفة ولاهوتيي القرن السابع ويعتبر من أكبر المعلمين الروحيين في الشرق المسيحي. ولد في شرق الجزيرة العربية في المنطقة التي كانت تعرف قديماً بالسريانية "بيث قطرايي" أي (القطر البحري) وهي منطقة تمتد مساحتها الجغرافية من الكويت شمالاً وحتى أقصى سلطنة عمان جنوباً .انخرط اسحق في السلك الرهباني مع شقيقه وهو لايزال شاباً يافعاً، وذاع صيته ف</div></div><div class="passage"><b>12.8</b> <code>78712#9</code><div class="ar">فأنصرف اسحق من هناك ووضع خيامه في وادي جرار، وأقام هناك، وأعاد اسحق حفر آبار المياه التي كان قد تم حفرَها أيام إبراهيم، وتم ردمها، وقد واجه اسحق مشاكل وصعوبات أخرى. 
+بعدها ذهب اسحق إلى بئر سبع وثبت مسكنَهٌ هناك. وفي هذا المكان ظهر الله لاسحق وجدد العهد معه بأنه سيبارك نسلهٌ، وأيضاً جاء أبيمالك إلى اسحق ليعقد الصلح معه.</div></div><div class="passage"><b>12.4</b> <code>78712#7</code><div class="ar">وبعد عدة سنين، حدث جوع في البلاد، فرحل اسحق إلى مدينة جَرَارَ، حيث أبيمالك كان ملكاً. وقد ادعى اسحق بأن رفقة هي أخته، ولكن أبيمالك كَشَفَ خدعة اسحق.</div></div></div><div class="hit"><h4 class="ar">متى تأسست الجمهورية المجرية السوفييتية؟</h4><p class="meta">nDCG@10 1.00 · 1 judged relevant</p><div class="passage"><b>33.2</b> <code>1117945#0</code><div class="ar">الجمهورية المجرية السوفييتية جمهورية شيوعية تأسست في المجر في مارس 1919 لم تدم إلا أربعة أشهر حيث انهارت الحكومة الشيوعية بعد دخول القوات الرومانية العاصمة المجرية بودابست في 6 أغسطس 1919 خلال الحرب المجرية الرومانية، تعد الجمهورية المجرية السوفييتية أول حكومة شيوعية تتشكل في أوروبا بعد ثورة أكتوبر في روسيا.</div></div><div class="passage"><b>30.6</b> <code>3708977#0</code><div class="ar">الجمهورية المجرية الأولى () أو حسب التسمية المعاصرة الجمهورية المجرية الشعبية () هي جمهورية شعبية قصيرة الأجل تأسست في أعقاب تفكك الإمبراطورية النمساوية المجرية عقب الحرب العالمية الأولى واستمرت من أواخر عام 1918 حتى منتصف عام 1919. حلت الجمهورية المجرية الأولى محل الإمبراطورية المجرية، وتم استبدالها بجمهورية أخرى قصيرة الأمد وهي الجمهورية المجرية السوفييتية التي استمرت 4 أشهر فقط حيث انهارت الحكو</div></div><div class="passage"><b>24.4</b> <code>682272#2</code><div class="ar">خدم في جيش الإمبراطورية النمساوية المجرية خلال الحرب العالمية الأولى وأسر في الجبهة الشرقية. بعدة عودته للمجر، انضم للحكومة الشيوعية التي أسست الجمهورية المجرية السوفييتية برئاسة بيلا كون. فر راكوشي إلى الاتحاد السوفيتي بعد سقوط الجمهورية الوليدة على يد القوات الرومانية.</div></div></div><div class="hit"><h4 class="ar">متى أغتيل الطفل محمد الدرة ؟</h4><p class="meta">nDCG@10 1.00 · 1 judged relevant</p><div class="passage"><b>19.7</b> <code>5914#0</code><div class="ar">وقعت حادثة قتل الصبي محمد الدرة في قطاع غزة في الثلاثين من سبتمبر عام 2000، في اليوم الثاني من انتفاضة الأقصى، وسط احتجاجات امتدت على نطاق واسع في جميع أنحاء الأراضي الفلسطينية. والتقطت عدسة المصور الفرنسي شارل إندرلان المراسل بقناة فرنسا 2 مشهد احتماء جمال الدرة وولده محمد البالغ من العمر اثنتي عشرة عامًا، خلف برميل إسمنتي، بعد وقوعهما وسط محاولات تبادل إطلاق النار بين الجنود الإسرائيليين وقوات ا</div></div><div class="passage"><b>18.7</b> <code>5914#48</code><div class="ar">أشارت شابيرا إلى أن الصبي الذي قتل هو رامي الدرة، وأعلنت وكالة رويترز و وكالة أنباء أسوشيتد برس هذا الاسم لأول مرة. ثم غير طلال أبو رحمة هذا الاسم إلى محمد ، وذلك عندما شاهد اللقطات صحافي آخر، وهو سامي الذي كان متزوجًا من شقيقة جمال الدرة. وأخبر أبو رحمة شابيرا بأن"سامي" صاح قائلًا،"هذا هو محمد الدرة، وهذا هو جمال الدرة أنا متزوج من شقيقته". في تلك اللحظة، كانوا يعلنون أن اسم الصبي هو رامي الدرة و</div></div><div class="passage"><b>17.8</b> <code>284770#2</code><div class="ar">كانت بداياتها في أنشودة "طلقة" التي تتحدث عن الطفل الشهيد محمد الدرة، ثم أصدرت شركة سنا لهالة ألبوم "عودة ليلى" الذي يتحدث عن الطفلة ليلى الفلسطينية التي هُجِّرت من أرضها وعادت إليها في نهاية المطاف، وقد صُور هذا الألبوم بمقاطع فيديو جيدة. بعد ذلك بفترة أصدرت ألبوم "فاطمة" وكان يحوي العديد من الأناشيد التي تجسد القضية الفلسطينية في كلمات مؤثرة واحتوى أيضا أنشودة "طلقة"!</div></div></div><div class="hit"><h4 class="ar">من هو نيكولاي ميخائيلوفتش كرامزين؟</h4><p class="meta">nDCG@10 1.00 · 1 judged relevant</p><div class="passage"><b>40.1</b> <code>616245#0</code><div class="ar">نيكولاي ميخائيلوفتش كرامزين ؛ 12 ديسمبر 1766 - 3 يونيو 1826 مؤرخ وروائي روسي .</div></div><div class="passage"><b>28.2</b> <code>31955#44</code><div class="ar">قرأ دوستويفسكي في شبابه "تاريخ الدولة الروسية" للمؤرّخ الروسي نيكولاي ميخائيلوفتش كرامزين، الذي أشادَ بمبادئ المُحافظين وباستقلالية وسيادة الدولة الروسيّة، وهي الأفكار التي تبنّاها فيودور في وقتٍ لاحق. وقبل اعتقاله بسبب رابطة بيتراشيفسكي التي كان أحد أعضائها عام 1849، ذكر دوستويفسكي أنه "ليس هناك فكرة أسخف من أن تكونَ الحكومة جمهورية في روسيا". وفي عام 1881، في مُذكَراته ذكر دوستويفسكي أن الشعب وا</div></div><div class="passage"><b>25.2</b> <code>263789#5</code><div class="ar">ان مدينة سيمبيرسك هي مسقط رأس فلاديمير لينين والروائي الروسي الكبير ايفان غونتشاروف والمؤرخ نيكولاي ميخائيلوفتش كرامزين وغيرهم من مشاهير العلوم والاداب في روسيا. لقد افتتح في المدينة عام 1789 أحد أول المسارح في روسيا وأول مكتبة عامة في المنطقة " مكتبة كارامزين " تبعها افتتاح مكتبة " غونتشاروف " عام 1893 وفي عام 1809 افتتحت أول مدرسة ثانوية ومنذ عام 1873 عملت مدرسة التدريب العسكري. بعد قيام ثورة أك</div></div></div>
+
+<h2>Where it fails</h2>
+<p>1,124 of 2,896 judged queries score nDCG@10 = 0
+(38.8%), and the median query scores
+0.301. A mean hides this, so it is stated: for close to four queries in ten, nothing
+useful appears in the top ten.</p>
+<table>
+<thead><tr><th>query</th><th class="num">judged relevant</th><th class="num">nDCG@10</th><th>what came back first</th></tr></thead>
+<tbody><tr><td class="ar">هل عدم القيام بجهد جسماني ممكن ان يسبب الأرق؟</td><td class="num">2</td><td class="num">0.00</td><td>3924773#4, 1746413#1, 1181643#15</td></tr><tr><td class="ar">متى تأسست شركة الفودافون؟</td><td class="num">1</td><td class="num">0.00</td><td>2787014#4, 1336550#0, 3349394#2</td></tr><tr><td class="ar">متى عاش إبن الهيثم ؟</td><td class="num">2</td><td class="num">0.00</td><td>1803#3, 1803#28, 1803#40</td></tr></tbody></table>
+<p class="meta">The last column is the docno of the top results, so the failure can be looked up in the
+collection rather than taken on trust.</p>
+
+<h2>What this does not do</h2>
+<ul class="limits">
+<li>It is BM25. No embeddings, no reranking, no query expansion. A dense retriever or a cross-encoder reranker
+would beat it, and that is the next thing worth building, not something this page pretends to have done.</li>
+<li>Arabic folding is light on purpose: no stemming and no morphological analysis. A stemmer would change these
+numbers in both directions and it is not measured here.</li>
+<li>MIRACL Arabic is a research collection. Its queries are written by annotators, not by customers, and the
+judgments are pooled, so an unjudged passage is treated as irrelevant even when it is good.</li>
+<li>The index is one SQLite file on one machine. Two million passages fit; a hundred million would not.</li>
+<li>Scoring is vectorised with numpy using the same formula as the plain-Python path, and a test pins the two
+together on a small index. The numbers above come from the vectorised path.</li>
+</ul>
+
+<h2>Reproduce it</h2>
+<pre>pip install -r requirements.txt
+python fetch_data.py                       # MIRACL Arabic: 320 MB, five shards plus dev judgments
+python -m arabic_bm25 build --db index.db  # run it more than once; it resumes per shard (~80 s each)
+python -m arabic_bm25 evaluate --db index.db
+python -m arabic_bm25 tune --db index.db
+python -m arabic_bm25 examples --db index.db
+python -m arabic_bm25 report
+python -m pytest -q</pre>
+<p>Search from the command line: <code>python -m arabic_bm25 search --db index.db --query "..."</code>.</p>
+
+<footer>MIRACL Arabic (miracl/miracl-corpus, miracl/miracl), research use. Every figure on this page is read
+from <code>results/*.json</code>.</footer>
+</main>
+</body>
+</html>

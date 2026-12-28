@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+data/miracl/
+index.db
+index.db-wal
+index.db-shm

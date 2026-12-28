@@ -1,119 +1,150 @@
-"""BM25 ranking over Arabic documents, in plain Python.
+"""The inverted index: built shard by shard, stored in SQLite.
 
-BM25 scores a document by how often the query terms appear in it, weighted by
-how rare each term is across the collection, and corrected for document length
-so long documents do not win just by being long.
+A two-million-passage corpus is 106 million postings. Holding all of them in
+Python while building does not fit in a small machine, so the index is built one
+shard at a time: each shard produces its own packed postings, and a query merges
+the (at most five) blobs for a term. Memory stays flat, and the index is a single
+SQLite file a reader can open and inspect.
+
+    docs(rowid, docno, length)                  one row per passage
+    postings(term, shard, df, ids BLOB, tfs BLOB)  packed doc ids and term frequencies
+    terms(term, df)                             document frequency across all shards
+    meta(key, value)                            corpus size, average length, build time
 """
 from __future__ import annotations
 
+import gzip
 import json
-import math
-import re
-from collections import Counter
-from dataclasses import dataclass, field
+import sqlite3
+import time
+from array import array
+from pathlib import Path
 
-DIACRITICS = re.compile("[\u064b-\u0652\u0670\u06d6-\u06ed]")
-SPLIT = re.compile(r"[\s\u060c\u061b\u061f.,!?؛،:\"'()\[\]\-]+")
+from .normalize import tokens
 
-
-
-def normalize(text: str) -> str:
-    text = text.lower()
-    text = DIACRITICS.sub("", text).replace("\u0640", "")
-    for form in "\u0622\u0623\u0625\u0671":
-        text = text.replace(form, "\u0627")
-    text = text.replace("\u0649", "\u064a").replace("\u0629", "\u0647")
-    return text
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS docs (rowid INTEGER PRIMARY KEY, docno TEXT NOT NULL, length INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS postings (term TEXT NOT NULL, shard INTEGER NOT NULL, df INTEGER NOT NULL,
+                       ids BLOB NOT NULL, tfs BLOB NOT NULL, PRIMARY KEY (term, shard));
+CREATE TABLE IF NOT EXISTS terms (term TEXT PRIMARY KEY, df INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+"""
 
 
-# Stopwords are stored already normalised, so they match normalised tokens.
-_STOPWORD_SOURCE = """في من على الى عن مع هذا هذه ذلك التي الذي ان أن إن كان كانت
-هو هي هم ما لا لم لن قد كل بعض غير بين عند ثم أو او و"""
-STOPWORDS = frozenset(normalize(w) for w in _STOPWORD_SOURCE.split())
+def iter_passages(shard: Path):
+    with gzip.open(shard, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            record = json.loads(line)
+            yield record["docid"], record["text"]
 
 
-def tokenize(text: str, drop_stopwords: bool = True) -> list[str]:
-    tokens = [t for t in SPLIT.split(normalize(text)) if t]
-    if drop_stopwords:
-        tokens = [t for t in tokens if t not in STOPWORDS]
-    return tokens
+def build(shards: list[Path], db_path: Path, batch: int = 100_000, progress=None) -> dict:
+    started = time.time()
+    conn = sqlite3.connect(str(db_path))
+    conn.executescript(SCHEMA)
+    conn.execute("PRAGMA journal_mode=WAL")  # OFF corrupts the file when a build is killed
+    conn.execute("PRAGMA synchronous=FULL")  # a killed build must keep the shards it finished
+
+    # resumable: a shard already in the index is skipped, so a build that runs out
+    # of time continues where it stopped instead of starting again
+    done = {row[0] for row in conn.execute("SELECT DISTINCT shard FROM postings")}
+    doc_id = conn.execute("SELECT count(*) FROM docs").fetchone()[0]
+    total_tokens = conn.execute("SELECT coalesce(sum(length), 0) FROM docs").fetchone()[0]
+    for shard_index, shard in enumerate(shards):
+        if shard_index in done:
+            if progress:
+                progress(shard_index, doc_id, 0, time.time() - started)
+            continue
+        postings: dict[str, list] = {}
+        doc_rows = []
+        for docno, text in iter_passages(shard):
+            doc_id += 1
+            terms = tokens(text)
+            total_tokens += len(terms)
+            doc_rows.append((doc_id, docno, len(terms)))
+            counts: dict[str, int] = {}
+            for term in terms:
+                counts[term] = counts.get(term, 0) + 1
+            for term, freq in counts.items():
+                entry = postings.get(term)
+                if entry is None:
+                    postings[term] = entry = [array("i"), array("H")]
+                entry[0].append(doc_id)
+                entry[1].append(freq if freq < 65535 else 65535)
+            if len(doc_rows) >= batch:
+                conn.executemany("INSERT INTO docs VALUES (?,?,?)", doc_rows)
+                doc_rows.clear()
+        if doc_rows:
+            conn.executemany("INSERT INTO docs VALUES (?,?,?)", doc_rows)
+        conn.executemany(
+            "INSERT INTO postings VALUES (?,?,?,?,?)",
+            [(term, shard_index, len(ids), ids.tobytes(), tfs.tobytes())
+             for term, (ids, tfs) in postings.items()])
+        conn.commit()
+        if progress:
+            progress(shard_index, doc_id, len(postings), time.time() - started)
+        del postings
+    done_after = {row[0] for row in conn.execute("SELECT DISTINCT shard FROM postings")}
+    if len(done_after) < len(shards):
+        conn.close()
+        return {"complete": False, "documents": doc_id,
+                "shards_done": len(done_after), "shards_total": len(shards)}
+
+    conn.execute("DELETE FROM terms")
+    conn.execute("INSERT INTO terms SELECT term, sum(df) FROM postings GROUP BY term")
+    meta = {
+        "documents": str(doc_id),
+        "tokens": str(total_tokens),
+        "average_length": f"{total_tokens / max(doc_id, 1):.4f}",
+        "terms": str(conn.execute("SELECT count(*) FROM terms").fetchone()[0]),
+        "build_seconds": f"{time.time() - started:.1f}",
+    }
+    conn.execute("DELETE FROM meta")
+    conn.executemany("INSERT INTO meta VALUES (?,?)", meta.items())
+    conn.commit()
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_docs_docno ON docs(docno)")
+    conn.commit()
+    conn.close()
+    return {k: (float(v) if "." in v else int(v)) for k, v in meta.items()}
 
 
-@dataclass
-class Document:
-    doc_id: str
-    text: str
-    title: str = ""
+def load(db_path: Path) -> sqlite3.Connection:
+    if not Path(db_path).exists():
+        raise FileNotFoundError(f"no index at {db_path}; run `python -m arabic_bm25 build` first")
+    conn = sqlite3.connect(str(db_path))
+    return conn
 
 
-@dataclass
-class BM25Index:
-    k1: float = 1.5
-    b: float = 0.75
-    drop_stopwords: bool = True
-    docs: dict[str, Document] = field(default_factory=dict)
-    _tf: dict[str, Counter] = field(default_factory=dict, repr=False)
-    _df: Counter = field(default_factory=Counter, repr=False)
-    _len: dict[str, int] = field(default_factory=dict, repr=False)
-    _avgdl: float = 0.0
+def meta(conn: sqlite3.Connection) -> dict:
+    return dict(conn.execute("SELECT key, value FROM meta"))
 
-    # ---- building -------------------------------------------------------
-    def add(self, doc_id: str, text: str, title: str = "") -> None:
-        if doc_id in self.docs:
-            raise ValueError(f"duplicate doc_id: {doc_id}")
-        tokens = tokenize(title + " " + text, self.drop_stopwords)
-        self.docs[doc_id] = Document(doc_id, text, title)
-        self._tf[doc_id] = Counter(tokens)
-        self._len[doc_id] = len(tokens)
-        for term in set(tokens):
-            self._df[term] += 1
-        self._avgdl = sum(self._len.values()) / len(self._len) if self._len else 0.0
 
-    @property
-    def size(self) -> int:
-        return len(self.docs)
+def postings(conn: sqlite3.Connection, term: str) -> tuple[array, array, int]:
+    """Merge the per-shard blobs for one term into one pair of arrays."""
+    ids = array("i")
+    tfs = array("H")
+    df = 0
+    for _shard, part_df, ids_blob, tfs_blob in conn.execute(
+            "SELECT shard, df, ids, tfs FROM postings WHERE term = ? ORDER BY shard", (term,)):
+        part_ids = array("i")
+        part_ids.frombytes(ids_blob)
+        part_tfs = array("H")
+        part_tfs.frombytes(tfs_blob)
+        ids.extend(part_ids)
+        tfs.extend(part_tfs)
+        df += part_df
+    return ids, tfs, df
 
-    def idf(self, term: str) -> float:
-        """Lucene-style IDF: always positive, grows as the term gets rarer."""
-        n = self.size
-        df = self._df.get(term, 0)
-        return math.log(1 + (n - df + 0.5) / (df + 0.5))
 
-    # ---- searching ------------------------------------------------------
-    def score(self, doc_id: str, query_tokens: list[str]) -> float:
-        tf = self._tf[doc_id]
-        dl = self._len[doc_id]
-        total = 0.0
-        for term in query_tokens:
-            f = tf.get(term, 0)
-            if not f:
-                continue
-            denom = f + self.k1 * (1 - self.b + self.b * dl / (self._avgdl or 1.0))
-            total += self.idf(term) * (f * (self.k1 + 1)) / denom
-        return total
+def lengths(conn: sqlite3.Connection) -> array:
+    values = array("i", bytes(4 * (conn.execute("SELECT count(*) FROM docs").fetchone()[0] + 1)))
+    for rowid, length in conn.execute("SELECT rowid, length FROM docs"):
+        values[rowid] = length
+    return values
 
-    def search(self, query: str, k: int = 5) -> list[tuple[str, float]]:
-        query_tokens = tokenize(query, self.drop_stopwords)
-        if not query_tokens:
-            return []
-        scored = [(doc_id, self.score(doc_id, query_tokens)) for doc_id in self.docs]
-        scored = [(d, s) for d, s in scored if s > 0]
-        scored.sort(key=lambda pair: (-pair[1], pair[0]))
-        return scored[:k]
 
-    # ---- persistence ----------------------------------------------------
-    def to_json(self) -> str:
-        return json.dumps(
-            {"k1": self.k1, "b": self.b, "drop_stopwords": self.drop_stopwords,
-             "docs": [{"doc_id": d.doc_id, "title": d.title, "text": d.text}
-                      for d in self.docs.values()]},
-            ensure_ascii=False,
-        )
-
-    @classmethod
-    def from_json(cls, payload: str) -> "BM25Index":
-        raw = json.loads(payload)
-        index = cls(k1=raw["k1"], b=raw["b"], drop_stopwords=raw["drop_stopwords"])
-        for doc in raw["docs"]:
-            index.add(doc["doc_id"], doc["text"], doc.get("title", ""))
-        return index
+def docnos(conn: sqlite3.Connection, rowids: list[int]) -> dict[int, str]:
+    if not rowids:
+        return {}
+    placeholders = ",".join("?" * len(rowids))
+    return dict(conn.execute(f"SELECT rowid, docno FROM docs WHERE rowid IN ({placeholders})", rowids))
